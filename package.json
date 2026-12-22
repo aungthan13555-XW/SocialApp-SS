@@ -1,0 +1,13 @@
+{
+  "name": "tg-daily-checker-v2",
+  "version": "1.0.0",
+  "main": "index.js",
+  "dependencies": {
+    "telegraf": "^4.16.3",
+    "node-cron": "^3.0.3",
+    "moment-timezone": "^0.5.45"
+  },
+  "scripts": {
+    "start": "node index.js"
+  }
+}
