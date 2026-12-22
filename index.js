@@ -1,6 +1,8 @@
 const { Telegraf } = require('telegraf');
 const cron = require('node-cron');
 const moment = require('moment-timezone');
+const fs = require('fs');
+const path = require('path');
 
 // --- 基础配置 ---
 const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -9,9 +11,58 @@ const TIMEZONE = 'Asia/Yangon'; // 缅甸时区
 
 const bot = new Telegraf(BOT_TOKEN);
 
-// --- 核心存储 ---
+// --- 核心存储（Railway Volume 挂载到 /data）---
+const DATA_DIR = process.env.DATA_DIR || '/data';
+const STATE_FILE = path.join(DATA_DIR, 'screenshot-state.json');
+
 let allMembers = new Map(); // 记录群里所有发言过的“普通成员” {id: name}
 let activeUsers = new Set(); // 记录今天谁发了图或转发了消息
+let exemptUsers = new Map(); // 管理员手动设置的永久免检测名单 {id: name}
+let stateDate = moment().tz(TIMEZONE).format('YYYY-MM-DD');
+
+function saveState() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tempFile = `${STATE_FILE}.tmp`;
+    fs.writeFileSync(tempFile, JSON.stringify({
+      date: stateDate,
+      allMembers: Array.from(allMembers.entries()),
+      activeUsers: Array.from(activeUsers),
+      exemptUsers: Array.from(exemptUsers.entries())
+    }), 'utf8');
+    fs.renameSync(tempFile, STATE_FILE);
+  } catch (error) {
+    console.error('保存截图检测记录失败，请检查 Railway Volume /data：', error);
+  }
+}
+
+function loadState() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (!fs.existsSync(STATE_FILE)) return;
+    const saved = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    if (Array.isArray(saved.allMembers)) {
+      allMembers = new Map(saved.allMembers);
+    }
+    if (Array.isArray(saved.exemptUsers)) {
+      exemptUsers = new Map(saved.exemptUsers);
+    }
+    const today = moment().tz(TIMEZONE).format('YYYY-MM-DD');
+    stateDate = today;
+    // 只恢复当天的上传记录，避免把昨天的截图算作今天已完成。
+    if (saved.date === today && Array.isArray(saved.activeUsers)) {
+      activeUsers = new Set(saved.activeUsers);
+    } else {
+      activeUsers = new Set();
+      saveState();
+    }
+    console.log(`已恢复截图检测记录：员工 ${allMembers.size} 人，今日已上传 ${activeUsers.size} 人`);
+  } catch (error) {
+    console.error('读取截图检测记录失败：', error);
+  }
+}
+
+loadState();
 
 // 1. 自动收集与记录逻辑
 bot.on('message', async (ctx, next) => {
@@ -20,10 +71,17 @@ bot.on('message', async (ctx, next) => {
 
   const userId = ctx.from.id;
   const firstName = ctx.from.first_name;
+  const today = moment().tz(TIMEZONE).format('YYYY-MM-DD');
+  if (stateDate !== today) {
+    activeUsers.clear();
+    stateDate = today;
+    saveState();
+  }
 
   // 如果是发图片或转发消息，记为“已完成任务”
   if (ctx.message.photo || ctx.message.forward_date) {
     activeUsers.add(userId);
+    saveState();
     console.log(`[已记录完成] ${firstName} (${userId})`);
   }
 
@@ -35,6 +93,7 @@ bot.on('message', async (ctx, next) => {
       // 管理员 (administrator) 和 群主 (creator) 会被跳过
       if (memberStatus.status === 'member') {
         allMembers.set(userId, firstName);
+        saveState();
         console.log(`[新成员加入核查名单] ${firstName}`);
       }
     } catch (e) {
@@ -82,7 +141,7 @@ cron.schedule('0 12 * * *', async () => {
 
     // 遍历所有记录过的普通成员，找出没发图的人
     for (let [id, name] of allMembers) {
-      if (!activeUsers.has(id)) {
+      if (!activeUsers.has(id) && !exemptUsers.has(String(id))) {
         // 使用 Markdown 格式强制艾特
         mentions += `[${name}](tg://user?id=${id}) `;
       }
@@ -119,6 +178,67 @@ const ADMIN_IDS = (process.env.ADMIN_IDS || '')
   .split(',')
   .map(value => value.trim())
   .filter(Boolean);
+
+
+// 管理员永久免检测管理：私聊机器人使用 /exempt <Telegram ID> 和 /unexempt <Telegram ID>
+function isAuthorizedAdmin(ctx) {
+  return ctx.chat?.type === 'private' && ADMIN_IDS.includes(String(ctx.from.id));
+}
+
+bot.command('exempt', async (ctx) => {
+  if (!isAuthorizedAdmin(ctx)) {
+    return ctx.reply('⛔ Only authorized admins can manage permanent exemptions in private chat.');
+  }
+
+  const targetId = (ctx.message.text.split(/\s+/)[1] || '').trim();
+  if (!/^\d+$/.test(targetId)) {
+    return ctx.reply('Usage: /exempt <Telegram_ID>\nExample: /exempt 7816397159');
+  }
+
+  const targetName = allMembers.get(Number(targetId)) || allMembers.get(targetId) || `User ${targetId}`;
+  exemptUsers.set(String(targetId), targetName);
+  saveState();
+
+  await ctx.reply(
+    `✅ Permanent screenshot exemption enabled.\n\n👤 ${targetName}\n🆔 ID: ${targetId}\n\nThis user will be excluded from the 12:00 detection, including after Railway restarts.`
+  );
+});
+
+bot.command('unexempt', async (ctx) => {
+  if (!isAuthorizedAdmin(ctx)) {
+    return ctx.reply('⛔ Only authorized admins can manage permanent exemptions in private chat.');
+  }
+
+  const targetId = (ctx.message.text.split(/\s+/)[1] || '').trim();
+  if (!/^\d+$/.test(targetId)) {
+    return ctx.reply('Usage: /unexempt <Telegram_ID>\nExample: /unexempt 7816397159');
+  }
+
+  if (!exemptUsers.has(targetId)) {
+    return ctx.reply(`ℹ️ ID ${targetId} is not on the permanent exemption list.`);
+  }
+
+  const targetName = exemptUsers.get(targetId);
+  exemptUsers.delete(targetId);
+  saveState();
+
+  await ctx.reply(
+    `✅ Permanent screenshot exemption removed.\n\n👤 ${targetName}\n🆔 ID: ${targetId}\n\nThis user will be included in the next 12:00 detection if no screenshot is uploaded.`
+  );
+});
+
+bot.command('exemptlist', async (ctx) => {
+  if (!isAuthorizedAdmin(ctx)) {
+    return ctx.reply('⛔ Only authorized admins can view the exemption list in private chat.');
+  }
+
+  if (exemptUsers.size === 0) {
+    return ctx.reply('📋 Permanent exemption list is empty.');
+  }
+
+  const rows = Array.from(exemptUsers.entries()).map(([id, name]) => `👤 ${name}\n🆔 ID: ${id}`);
+  await ctx.reply(`📋 Permanent screenshot exemptions\n\n${rows.join('\n\n')}`);
+});
 
 const TEST_MENU = {
   reply_markup: {
@@ -166,7 +286,7 @@ bot.action('test_noon_detection', async (ctx) => {
   const pending = [];
 
   for (const [id, name] of allMembers) {
-    if (!activeUsers.has(id)) {
+    if (!activeUsers.has(id) && !exemptUsers.has(String(id))) {
       pending.push({ id, name });
     }
   }
