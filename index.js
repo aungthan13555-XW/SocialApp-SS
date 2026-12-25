@@ -11,12 +11,21 @@ const TIMEZONE = 'Asia/Yangon'; // 缅甸时区
 
 const bot = new Telegraf(BOT_TOKEN);
 
+// 第二个机器人专门向 LATE_GROUP_ID 发送未提交 Screenshot 的扣分通知。
+// 它只负责发送消息，不启动 polling，避免与主机器人争抢更新。
+const LATE_BOT_TOKEN = process.env.LATE_BOT_TOKEN;
+const LATE_GROUP_ID = process.env.LATE_GROUP_ID;
+const lateBot = LATE_BOT_TOKEN ? new Telegraf(LATE_BOT_TOKEN) : null;
+
 // --- 核心存储（Railway Volume 挂载到 /data）---
 const DATA_DIR = process.env.DATA_DIR || '/data';
 const STATE_FILE = path.join(DATA_DIR, 'screenshot-state.json');
 
 let allMembers = new Map(); // 记录群里所有发言过的“普通成员” {id: name}
 let activeUsers = new Set(); // 记录今天谁发了图或转发了消息
+// 持久化统计账本：按员工和 Yangon 日期记录提交、扣分，跨日/重启不丢失。
+let submissionLedger = {}; // { [userId]: { [YYYY-MM-DD]: true } }
+let deductionLedger = {}; // { [userId]: { [YYYY-MM-DD]: { points: 1, amountKs: 5000 } } }
 let exemptUsers = new Map(); // 管理员手动设置的永久免检测名单 {id: name}
 let stateDate = moment().tz(TIMEZONE).format('YYYY-MM-DD');
 
@@ -28,12 +37,54 @@ function saveState() {
       date: stateDate,
       allMembers: Array.from(allMembers.entries()),
       activeUsers: Array.from(activeUsers),
-      exemptUsers: Array.from(exemptUsers.entries())
+      exemptUsers: Array.from(exemptUsers.entries()),
+      submissionLedger,
+      deductionLedger
     }), 'utf8');
     fs.renameSync(tempFile, STATE_FILE);
   } catch (error) {
     console.error('保存截图检测记录失败，请检查 Railway Volume /data：', error);
   }
+}
+
+function recordSubmission(userId, date) {
+  const id = String(userId);
+  if (!submissionLedger[id]) submissionLedger[id] = {};
+  // 同一员工同一天只计一次；相册多张图也只计一次。
+  if (!submissionLedger[id][date]) {
+    submissionLedger[id][date] = true;
+    saveState();
+  }
+}
+
+function recordDeductionOnce(userId, date) {
+  const id = String(userId);
+  if (!deductionLedger[id]) deductionLedger[id] = {};
+  // 同一员工同一检测日期只扣一次，重复执行检测不会重复扣分。
+  if (deductionLedger[id][date]) return false;
+  deductionLedger[id][date] = { points: 1, amountKs: 5000, createdAt: Date.now(), notificationSent: false };
+  return true;
+}
+
+function getEmployeeStats(userId, nowDate = moment().tz(TIMEZONE)) {
+  const id = String(userId);
+  const submissions = submissionLedger[id] || {};
+  const deductions = deductionLedger[id] || {};
+  const today = nowDate.format('YYYY-MM-DD');
+  const monthPrefix = nowDate.format('YYYY-MM');
+  const weekStart = nowDate.clone().startOf('isoWeek').format('YYYY-MM-DD');
+  const weekEnd = nowDate.clone().endOf('isoWeek').format('YYYY-MM-DD');
+  const submittedDates = Object.keys(submissions).filter(d => submissions[d]);
+  const deductionDates = Object.keys(deductions);
+  const pointsFor = d => Number(deductions[d]?.points || 0);
+  return {
+    currentTotalDeduction: deductionDates.reduce((sum, d) => sum + pointsFor(d), 0),
+    todayDeduction: pointsFor(today),
+    monthDeduction: deductionDates.filter(d => d.startsWith(monthPrefix)).reduce((sum, d) => sum + pointsFor(d), 0),
+    weekSubmissions: submittedDates.filter(d => d >= weekStart && d <= weekEnd).length,
+    monthSubmissions: submittedDates.filter(d => d.startsWith(monthPrefix)).length,
+    missedDates: deductionDates.length
+  };
 }
 
 function loadState() {
@@ -47,6 +98,8 @@ function loadState() {
     if (Array.isArray(saved.exemptUsers)) {
       exemptUsers = new Map(saved.exemptUsers);
     }
+    submissionLedger = saved.submissionLedger && typeof saved.submissionLedger === 'object' ? saved.submissionLedger : {};
+    deductionLedger = saved.deductionLedger && typeof saved.deductionLedger === 'object' ? saved.deductionLedger : {};
     const today = moment().tz(TIMEZONE).format('YYYY-MM-DD');
     stateDate = today;
     // 只恢复当天的上传记录，避免把昨天的截图算作今天已完成。
@@ -113,7 +166,7 @@ async function isAuthorizedAdmin(ctx) {
 function addRegularMember(user) {
   if (!user || user.id == null) return false;
   const id = Number(user.id);
-  const name = user.first_name || user.username || `User ${id}`;
+  const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || `User ${id}`;
   const changed = !allMembers.has(id) || allMembers.get(id) !== name;
   allMembers.set(id, name);
   return changed;
@@ -129,7 +182,7 @@ function removeMemberFromActiveRoster(userId) {
   }
 }
 
-// 1. 群消息自动登记：老员工只要发过群消息即可补登记；发截图则记录当天完成。
+// 1. 群消息自动登记：老员工只要发过群消息即可补登记；只有发送图片才计为截图提交。
 bot.on('message', async (ctx, next) => {
   if (!ctx.chat || ctx.chat.id.toString() !== GROUP_ID.toString() || !ctx.from) return next();
 
@@ -151,10 +204,11 @@ bot.on('message', async (ctx, next) => {
 
     if (isRegularMemberStatus(memberStatus)) {
       const changed = addRegularMember(ctx.from);
-      if (ctx.message.photo || ctx.message.forward_date) {
+      if (ctx.message.photo) {
         activeUsers.add(userId);
+        recordSubmission(userId, today);
       }
-      if (changed || ctx.message.photo || ctx.message.forward_date) saveState();
+      if (changed || ctx.message.photo) saveState();
     }
   } catch (error) {
     console.error('读取发言者群成员身份失败：', error.message);
@@ -229,34 +283,88 @@ cron.schedule('0 12 * * *', async () => {
   
   try {
     const today = moment().tz(TIMEZONE).format('YYYY-MM-DD');
-    let mentions = "";
-
-    // 每次检测前实时获取群管理员名单，群主/管理员自动永久免检测。
     const groupAdminIds = await getCurrentGroupAdminIds();
 
-    // 遍历已登记的普通成员，排除群管理员及手动永久免检测人员。
-    for (let [id, name] of allMembers) {
+    // 只检测已登记普通员工；排除群管理员、当天已提交截图者及永久免检人员。
+    const pendingMembers = [];
+    for (const [id, name] of allMembers) {
       const isAdmin = groupAdminIds.has(String(id));
       const hasUploaded = sameIdSetHas(activeUsers, id);
       const isManuallyExempt = exemptUsers.has(String(id));
       if (!isAdmin && !hasUploaded && !isManuallyExempt) {
-        const safeName = String(name || 'Employee').replace(/\\/g, '\\\\').replace(/\[/g, '\\[').replace(/\]/g, '\\]');
-        mentions += `[${safeName}](tg://user?id=${id}) `;
+        pendingMembers.push({ id: String(id), name: String(name || 'Employee') });
       }
     }
 
-    // 如果有人没完成任务，发送艾特消息
-    if (mentions.trim().length > 0) {
-      const text = 
-        `📢 Daily Task Reminders\n\n` +
-        `👤Member：${mentions.trim()}\n` +
-        `📅 Date：${today}\n` +
-        `🌅 Today： No new images uploaded`;
-      
-      await bot.telegram.sendMessage(GROUP_ID, text, { parse_mode: 'Markdown' });
-      console.log('提醒消息已发出');
+    const escapeHtml = (value) => String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+    if (pendingMembers.length > 0) {
+      // 先把本轮实际扣分写入持久化账本，再发通知；重复执行不会重复扣分。
+      for (const member of pendingMembers) {
+        recordDeductionOnce(member.id, today);
+      }
+      saveState();
+      const deductionNotificationsPending = pendingMembers.filter(({ id }) =>
+        deductionLedger[String(id)]?.[today]?.notificationSent !== true
+      );
+
+      // 主群：严格按用户确认的格式，不添加 Point 统计字段。
+      const memberBlocks = pendingMembers.map(({ id, name }) =>
+        `@<a href="tg://user?id=${id}">${escapeHtml(name)}</a>\n\n✍🏻 ID:<a href="tg://user?id=${id}">${escapeHtml(id)}</a>`
+      );
+      const mainGroupText =
+        `📢 Screenshot Reminder\n\n` +
+        `📅 Date: ${today}\n\n` +
+        `👤 Member:\n\n` +
+        `${memberBlocks.join('\n\n')}\n\n` +
+        `⚠️ No screenshot submitted.\n\n` +
+        `📌 Total: ${pendingMembers.length} employee(s)`;
+
+      await bot.telegram.sendMessage(GROUP_ID, mainGroupText, {
+        parse_mode: 'HTML',
+        disable_web_page_preview: true
+      });
+      console.log(`主群 Screenshot Reminder 已发送，共 ${pendingMembers.length} 人。`);
+
+      // 第二群：统一标题；只对本次新扣分人员发扣分明细，防止重复扣分通知。
+      if (!lateBot || !LATE_GROUP_ID) {
+        throw new Error('未配置 LATE_BOT_TOKEN 或 LATE_GROUP_ID，第二群扣分通知未发送。');
+      }
+      if (deductionNotificationsPending.length > 0) {
+        const deductionRows = deductionNotificationsPending.map(({ id, name }) => {
+          const stats = getEmployeeStats(id, moment.tz(today, 'YYYY-MM-DD', TIMEZONE));
+          const userUrl = `tg://user?id=${id}`;
+          return (
+            `👤 <a href="${userUrl}">${escapeHtml(name)}</a> + ` +
+            `@<a href="${userUrl}">${escapeHtml(id)}</a>\n` +
+            `❌ Deducted: 1 Point（5000 KS）\n` +
+            `📊 Today's Deduction: ${stats.todayDeduction} Point(s)\n` +
+            `📅 Monthly Deduction: ${stats.monthDeduction} Point(s)`
+          );
+        });
+        const lateGroupText =
+          `📢 Screenshot Reminder\n\n` +
+          `📅 Date: ${today}\n\n` +
+          `${deductionRows.join('\n\n')}\n\n` +
+          `📌 Total: ${deductionNotificationsPending.length} employee(s)`;
+        await lateBot.telegram.sendMessage(LATE_GROUP_ID, lateGroupText, {
+          parse_mode: 'HTML',
+          disable_web_page_preview: true
+        });
+        for (const member of deductionNotificationsPending) {
+          deductionLedger[String(member.id)][today].notificationSent = true;
+        }
+        saveState();
+        console.log(`第二群扣分通知已发送，本轮扣分通知 ${deductionNotificationsPending.length} 人。`);
+      } else {
+        console.log('没有待发送的扣分通知，跳过重复通知。');
+      }
     } else {
-      console.log('全员已完成任务，无需艾特');
+      console.log('全员已完成任务，无需向两个群发送未提交通知。');
     }
 
     // 每天重置发图记录，但保留 allMembers 名单以便第二天继续核查
@@ -369,6 +477,26 @@ bot.command('exemptlist', async (ctx) => {
   await ctx.reply(`📋 Permanent screenshot exemptions\n\n${rows.join('\n\n')}`);
 });
 
+// 管理员查看员工 Point 与提交统计：/stats <Telegram_ID>
+bot.command('stats', async (ctx) => {
+  if (!(await requirePrivateAdmin(ctx))) return;
+  const targetId = (ctx.message.text.split(/\s+/)[1] || '').trim();
+  if (!/^\d+$/.test(targetId)) return ctx.reply('Usage: /stats <Telegram_ID>');
+  const name = allMembers.get(Number(targetId)) || allMembers.get(targetId) || `User ${targetId}`;
+  const stats = getEmployeeStats(targetId);
+  await ctx.reply(
+    `📊 Employee Statistics\n\n` +
+    `👤 ${name}\n🆔 ID: ${targetId}\n\n` +
+    `⭐ Current Total Deduction: ${stats.currentTotalDeduction} Point(s)\n` +
+    `📍 Today's Deduction: ${stats.todayDeduction} Point(s)\n` +
+    `📅 This Month's Deduction: ${stats.monthDeduction} Point(s)\n\n` +
+    `📤 This Week's Submissions: ${stats.weekSubmissions}\n` +
+    `📤 This Month's Submissions: ${stats.monthSubmissions}\n` +
+    `⚠️ Missed Dates: ${stats.missedDates}\n\n` +
+    `Each missed noon check deducts 1 Point (5000 KS), at most once per employee per date.`
+  );
+});
+
 const TEST_MENU = {
   reply_markup: {
     inline_keyboard: [
@@ -433,17 +561,20 @@ bot.action('test_noon_detection', async (ctx) => {
     );
   }
 
-  const memberLines = pending.map(({ id, name }) =>
-    `👤 <a href="tg://user?id=${id}">${String(name || 'Employee').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;')}</a>\n🆔 ID: <code>${id}</code>`
-  ).join('\n\n');
-
+  const memberBlocks = pending.map(({ id, name }) => {
+    const safeName = String(name || 'Employee')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return `@<a href="tg://user?id=${id}">${safeName}</a>\n\n✍🏻 ID:<a href="tg://user?id=${id}">${id}</a>`;
+  });
   await ctx.reply(
-    `🧪 12:00 Detection Test\n\n` +
+    `🧪 Screenshot Reminder Preview\n\n` +
+    `📢 Screenshot Reminder\n\n` +
     `📅 Date: ${today}\n\n` +
-    `⚠️ Members who have not uploaded a screenshot:\n\n` +
-    `${memberLines}\n\n` +
-    `📌 Total: ${pending.length} member(s)\n\n` +
-    `ℹ️ This is a private test preview. The group was not notified and daily records were not reset.`,
+    `👤 Member:\n\n${memberBlocks.join('\n\n')}\n\n` +
+    `⚠️ No screenshot submitted.\n\n` +
+    `📌 Total: ${pending.length} employee(s)\n\n` +
+    `ℹ️ Private preview only. No group message, deduction, or daily reset was performed.`,
     { parse_mode: 'HTML' }
   );
 });
