@@ -532,61 +532,91 @@ bot.command('test', async (ctx) => {
   );
 });
 
-bot.action('test_screenshot_reminder', async (ctx) => {
-  if (ctx.chat.type !== 'private' || !(await isAuthorizedAdmin(ctx))) {
-    return ctx.answerCbQuery('Not authorized.', { show_alert: true });
+async function safeAnswerTestCallback(ctx, text) {
+  try {
+    await ctx.answerCbQuery(text);
+  } catch (error) {
+    // Telegram may expire an old callback query; do not let that stop the test.
+    console.warn('[TEST] Callback acknowledgement failed:', error.message);
   }
+}
 
-  await ctx.answerCbQuery('Sending reminder test...');
-  await ctx.reply(BURMESE_SCREENSHOT_REMINDER);
+async function authorizeTestCallback(ctx) {
+  if (!ctx.chat || ctx.chat.type !== 'private') {
+    await ctx.reply('Please use the test menu in a private chat with this bot.');
+    return false;
+  }
+  if (!(await isAuthorizedAdmin(ctx))) {
+    await ctx.reply('⛔ Only group administrators can use this test menu.');
+    return false;
+  }
+  return true;
+}
+
+bot.action('test_screenshot_reminder', async (ctx) => {
+  // Acknowledge immediately, before any Telegram API/admin lookup.
+  await safeAnswerTestCallback(ctx, 'Sending reminder test...');
+  try {
+    if (!(await authorizeTestCallback(ctx))) return;
+    await ctx.reply(BURMESE_SCREENSHOT_REMINDER);
+  } catch (error) {
+    console.error('[TEST] Screenshot reminder test failed:', error);
+    try { await ctx.reply('❌ Test failed. Please check Railway Deploy Logs.'); } catch (_) {}
+  }
 });
 
 bot.action('test_noon_detection', async (ctx) => {
-  if (ctx.chat.type !== 'private' || !(await isAuthorizedAdmin(ctx))) {
-    return ctx.answerCbQuery('Not authorized.', { show_alert: true });
-  }
+  // Acknowledge immediately so Telegram does not expire the callback while
+  // the bot checks group administrators and builds the private preview.
+  await safeAnswerTestCallback(ctx, 'Running detection preview...');
+  try {
+    if (!(await authorizeTestCallback(ctx))) return;
 
-  await ctx.answerCbQuery('Running detection preview...');
+    const today = moment().tz(TIMEZONE).format('YYYY-MM-DD');
+    const pending = [];
+    const groupAdminIds = await getCurrentGroupAdminIds();
 
-  const today = moment().tz(TIMEZONE).format('YYYY-MM-DD');
-  const pending = [];
-  const groupAdminIds = await getCurrentGroupAdminIds();
-
-  for (const [id, name] of allMembers) {
-    if (!groupAdminIds.has(String(id)) &&
-        !sameIdSetHas(activeUsers, id) &&
-        !exemptUsers.has(String(id))) {
-      pending.push({ id, name });
+    for (const [id, name] of allMembers) {
+      if (!groupAdminIds.has(String(id)) &&
+          !sameIdSetHas(activeUsers, id) &&
+          !exemptUsers.has(String(id))) {
+        pending.push({ id, name });
+      }
     }
-  }
 
-  if (pending.length === 0) {
-    return ctx.reply(
-      `🧪 12:00 Detection Test\n\n` +
-      `📅 Date: ${today}\n\n` +
-      `✅ No pending members were found.\n` +
-      `All recorded members have uploaded a screenshot, or no members have been recorded yet.\n\n` +
-      `ℹ️ This is a private test preview. The group was not notified and daily records were not reset.`
+    if (pending.length === 0) {
+      return ctx.reply(
+        `🧪 12:00 Detection Test\n\n` +
+        `📅 Date: ${today}\n\n` +
+        `✅ No pending members were found.\n` +
+        `All recorded members have uploaded a screenshot, or no members have been recorded yet.\n\n` +
+        `ℹ️ This is a private test preview. The group was not notified and daily records were not reset.`
+      );
+    }
+
+    const memberBlocks = pending.map(({ id, name }) => {
+      const userId = escapeHtml(id);
+      const userName = escapeHtml(name || 'Employee');
+      return `👤 Member: @<a href="tg://user?id=${userId}">${userName}</a>\n` +
+        `✍🏻 ID:<a href="tg://user?id=${userId}">${userId}</a>`;
+    });
+
+    await ctx.reply(
+      `🧪 Screenshot Reminder Preview\n\n` +
+      `📢 Screenshot Reminder\n\n` +
+      `📅 Date: ${today}\n` +
+      `${memberBlocks.join('\n')}\n` +
+      `⚠️ No screenshot submitted.\n` +
+      `📌 Total: ${pending.length} employee(s)\n\n` +
+      `ℹ️ Private preview only. No group message, deduction, or daily reset was performed.`,
+      { parse_mode: 'HTML' }
     );
+  } catch (error) {
+    console.error('[TEST] Noon detection preview failed:', error);
+    try {
+      await ctx.reply('❌ 12:00 detection test failed. Please check Railway Deploy Logs.');
+    } catch (_) {}
   }
-
-  const memberBlocks = pending.map(({ id, name }) => {
-    const userId = escapeHtml(id);
-    const userName = escapeHtml(name || 'Employee');
-    return `👤 Member: @<a href="tg://user?id=${userId}">${userName}</a>\n` +
-      `✍🏻 ID:<a href="tg://user?id=${userId}">${userId}</a>`;
-  });
-
-  await ctx.reply(
-    `🧪 Screenshot Reminder Preview\n\n` +
-    `📢 Screenshot Reminder\n\n` +
-    `📅 Date: ${today}\n` +
-    `${memberBlocks.join('\n')}\n` +
-    `⚠️ No screenshot submitted.\n` +
-    `📌 Total: ${pending.length} employee(s)\n\n` +
-    `ℹ️ Private preview only. No group message, deduction, or daily reset was performed.`,
-    { parse_mode: 'HTML' }
-  );
 });
 
 
