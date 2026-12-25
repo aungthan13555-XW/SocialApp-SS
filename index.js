@@ -510,7 +510,8 @@ const TEST_MENU = {
   reply_markup: {
     inline_keyboard: [
       [{ text: '📢 测试截图提醒', callback_data: 'test_screenshot_reminder' }],
-      [{ text: '👤 测试 12:00 未上传截图检测', callback_data: 'test_noon_detection' }]
+      [{ text: '👤 测试 12:00 未上传截图检测', callback_data: 'test_noon_detection' }],
+      [{ text: '💸 测试扣分及第二群通知', callback_data: 'test_deduction_second_group' }]
     ]
   }
 };
@@ -526,8 +527,8 @@ bot.command('test', async (ctx) => {
 
   await ctx.reply(
     '🧪 Screenshot Bot Test Menu\n\n' +
-    'Choose a test below. Test results will be sent only to this private chat.\n' +
-    'No group message will be sent and daily records will not be reset.',
+    'Choose a test below. Reminder and detection previews stay in this private chat.\n' +
+    'The deduction test sends a clearly marked TEST message to the second group only. No real points are deducted and daily records are not reset.',
     TEST_MENU
   );
 });
@@ -619,6 +620,83 @@ bot.action('test_noon_detection', async (ctx) => {
   }
 });
 
+
+
+// 第三项测试：模拟扣分并向第二群发送明确标记的测试通知。
+// 不写入 deductionLedger，不执行真实扣分，不重置当天提交记录。
+bot.action('test_deduction_second_group', async (ctx) => {
+  await safeAnswerTestCallback(ctx, 'Sending second-group deduction test...');
+  try {
+    if (!(await authorizeTestCallback(ctx))) return;
+
+    if (!LATE_BOT_TOKEN || !LATE_GROUP_ID || !lateBot) {
+      return ctx.reply('❌ 第二群测试失败：请检查 LATE_BOT_TOKEN 和 LATE_GROUP_ID 是否已配置。');
+    }
+
+    const today = moment().tz(TIMEZONE).format('YYYY-MM-DD');
+    const groupAdminIds = await getCurrentGroupAdminIds();
+    let candidates = [];
+
+    // 优先使用当前12:00检测逻辑筛出的未提交普通员工。
+    for (const [id, name] of allMembers) {
+      if (!groupAdminIds.has(String(id)) &&
+          !sameIdSetHas(activeUsers, id) &&
+          !exemptUsers.has(String(id))) {
+        candidates.push({ id: String(id), name: String(name || 'Employee') });
+      }
+    }
+
+    // 即使当前无人欠交，也允许用一名普通员工演示通知格式。
+    if (candidates.length === 0) {
+      for (const [id, name] of allMembers) {
+        if (!groupAdminIds.has(String(id)) && !exemptUsers.has(String(id))) {
+          candidates.push({ id: String(id), name: String(name || 'Employee') });
+          break;
+        }
+      }
+    }
+
+    if (candidates.length === 0) {
+      return ctx.reply('❌ 没有可用于测试的普通员工记录。请先登记至少一名员工。');
+    }
+
+    const testMember = candidates[0];
+    const stats = getEmployeeStats(testMember.id);
+    const userId = escapeHtml(testMember.id);
+    const userName = escapeHtml(testMember.name);
+    const userUrl = `tg://user?id=${userId}`;
+
+    const testMessage =
+      `📢 Screenshot Reminder\n\n` +
+      `📅 Date: ${today}\n\n` +
+      `🧪 TEST ONLY — No real deduction\n\n` +
+      `👤 Employee: @<a href="${userUrl}">${userName}</a> + ` +
+      `<a href="${userUrl}">${userId}</a>\n` +
+      `❌ Simulated Deduction: 1 Point（5000 KS）\n` +
+      `📊 Today's Deduction (including this test): ${stats.todayDeduction + 1} Point(s)\n` +
+      `📅 Monthly Deduction (including this test): ${stats.monthDeduction + 1} Point(s)\n\n` +
+      `📌 Total: 1 employee(s)\n\n` +
+      `ℹ️ Test notification only. No Point ledger was changed.`;
+
+    await lateBot.telegram.sendMessage(LATE_GROUP_ID, testMessage, {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true
+    });
+
+    await ctx.reply(
+      `✅ 第二群扣分通知测试已发送。\n\n` +
+      `👤 Employee: ${testMember.name}\n` +
+      `🆔 ID: ${testMember.id}\n` +
+      `💸 模拟扣分：1 Point（5000 KS）\n\n` +
+      `⚠️ 这是测试消息，没有实际扣分，也没有修改提交记录。`
+    );
+  } catch (error) {
+    console.error('[TEST] Second-group deduction notification test failed:', error);
+    try {
+      await ctx.reply('❌ 第二群扣分通知测试失败。请检查 Railway Deploy Logs，以及第二群机器人权限和配置。');
+    } catch (_) {}
+  }
+});
 
 // 5. 启动机器人
 bot.launch({
