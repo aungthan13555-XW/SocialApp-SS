@@ -64,45 +64,137 @@ function loadState() {
 
 loadState();
 
-// 1. 自动收集与记录逻辑
+// --- 成员身份辅助函数 ---
+function isGroupAdminStatus(status) {
+  return status === 'creator' || status === 'administrator';
+}
+
+function isRegularMemberStatus(member) {
+  if (!member) return false;
+  if (member.status === 'member') return true;
+  return member.status === 'restricted' && member.is_member === true;
+}
+
+function sameIdSetHas(set, id) {
+  const target = String(id);
+  for (const value of set) if (String(value) === target) return true;
+  return false;
+}
+
+// 自动查询群管理员：以 Telegram 群内实际管理员身份为准。
+// Railway ADMIN_IDS 仅作为 API 查询失败时的备用管理员/机器人管理权限名单。
+async function getCurrentGroupAdminIds() {
+  const ids = new Set(ADMIN_IDS.map(String));
+  try {
+    const admins = await bot.telegram.getChatAdministrators(GROUP_ID);
+    for (const admin of admins) {
+      if (admin && admin.user && admin.user.id != null) {
+        ids.add(String(admin.user.id));
+      }
+    }
+  } catch (error) {
+    console.error('获取群管理员名单失败，将使用 ADMIN_IDS 备用名单：', error.message);
+  }
+  return ids;
+}
+
+async function isAuthorizedAdmin(ctx) {
+  if (!ctx.from) return false;
+  if (ADMIN_IDS.includes(String(ctx.from.id))) return true;
+  try {
+    const member = await bot.telegram.getChatMember(GROUP_ID, ctx.from.id);
+    return isGroupAdminStatus(member.status);
+  } catch (error) {
+    console.error('验证群管理员身份失败：', error.message);
+    return false;
+  }
+}
+
+function addRegularMember(user) {
+  if (!user || user.id == null) return false;
+  const id = Number(user.id);
+  const name = user.first_name || user.username || `User ${id}`;
+  const changed = !allMembers.has(id) || allMembers.get(id) !== name;
+  allMembers.set(id, name);
+  return changed;
+}
+
+function removeMemberFromActiveRoster(userId) {
+  const target = String(userId);
+  for (const id of allMembers.keys()) {
+    if (String(id) === target) allMembers.delete(id);
+  }
+  for (const id of activeUsers) {
+    if (String(id) === target) activeUsers.delete(id);
+  }
+}
+
+// 1. 群消息自动登记：老员工只要发过群消息即可补登记；发截图则记录当天完成。
 bot.on('message', async (ctx, next) => {
-  // 只处理指定群组的消息
-  if (ctx.chat.id.toString() !== GROUP_ID.toString()) return next();
+  if (!ctx.chat || ctx.chat.id.toString() !== GROUP_ID.toString() || !ctx.from) return next();
 
   const userId = ctx.from.id;
-  const firstName = ctx.from.first_name;
   const today = moment().tz(TIMEZONE).format('YYYY-MM-DD');
   if (stateDate !== today) {
     activeUsers.clear();
     stateDate = today;
-    saveState();
   }
 
-  // 如果是发图片或转发消息，记为“已完成任务”
-  if (ctx.message.photo || ctx.message.forward_date) {
-    activeUsers.add(userId);
-    saveState();
-    console.log(`[已记录完成] ${firstName} (${userId})`);
-  }
-
-  // 动态维护“待考核名单”：如果是新面孔，检查是否为普通成员
-  if (!allMembers.has(userId)) {
-    try {
-      const memberStatus = await ctx.getChatMember(userId);
-      // 只有身份是 'member' (普通成员) 的人才会被加入考核名单
-      // 管理员 (administrator) 和 群主 (creator) 会被跳过
-      if (memberStatus.status === 'member') {
-        allMembers.set(userId, firstName);
-        saveState();
-        console.log(`[新成员加入核查名单] ${firstName}`);
-      }
-    } catch (e) {
-      console.error("无法获取成员权限详情:", e);
+  try {
+    const memberStatus = await ctx.getChatMember(userId);
+    if (isGroupAdminStatus(memberStatus.status)) {
+      // 群管理员自动免检测，不进入普通员工名单。
+      removeMemberFromActiveRoster(userId);
+      saveState();
+      return next();
     }
+
+    if (isRegularMemberStatus(memberStatus)) {
+      const changed = addRegularMember(ctx.from);
+      if (ctx.message.photo || ctx.message.forward_date) {
+        activeUsers.add(userId);
+      }
+      if (changed || ctx.message.photo || ctx.message.forward_date) saveState();
+    }
+  } catch (error) {
+    console.error('读取发言者群成员身份失败：', error.message);
+    // 查询失败时不擅自将用户加入考核名单，避免把管理员误判为普通员工。
   }
   return next();
 });
 
+// 2. Telegram 成员状态更新：新员工进群自动登记，管理员身份自动免检，退群/被踢自动移除。
+// 必须在 bot.launch 的 allowedUpdates 中订阅 chat_member。
+bot.on('chat_member', async (ctx) => {
+  const update = ctx.chatMember;
+  if (!update || !update.chat || update.chat.id.toString() !== GROUP_ID.toString()) return;
+
+  const user = update.new_chat_member && update.new_chat_member.user;
+  if (!user) return;
+
+  const status = update.new_chat_member.status;
+  if (isGroupAdminStatus(status)) {
+    removeMemberFromActiveRoster(user.id);
+    saveState();
+    console.log(`[群管理员自动免检测] ${user.first_name || user.id} (${user.id})`);
+    return;
+  }
+
+  if (isRegularMemberStatus(update.new_chat_member)) {
+    if (addRegularMember(user)) {
+      saveState();
+      console.log(`[新成员自动登记] ${user.first_name || user.id} (${user.id})`);
+    }
+    return;
+  }
+
+  if (status === 'left' || status === 'kicked' ||
+      (status === 'restricted' && update.new_chat_member.is_member === false)) {
+    removeMemberFromActiveRoster(user.id);
+    saveState();
+    console.log(`[成员退出/被移除，停止检测] ${user.first_name || user.id} (${user.id})`);
+  }
+});
 
 // 2. နေ့စဉ် Screenshot သတိပေးချက် — မနက် 10:00 နှင့် ည 10:00 (Yangon time)
 // အားလုံးကိုသာ သတိပေးမည်ဖြစ်ပြီး မည်သူ့ကိုမျှ mention/tag မလုပ်ပါ။
@@ -139,11 +231,17 @@ cron.schedule('0 12 * * *', async () => {
     const today = moment().tz(TIMEZONE).format('YYYY-MM-DD');
     let mentions = "";
 
-    // 遍历所有记录过的普通成员，找出没发图的人
+    // 每次检测前实时获取群管理员名单，群主/管理员自动永久免检测。
+    const groupAdminIds = await getCurrentGroupAdminIds();
+
+    // 遍历已登记的普通成员，排除群管理员及手动永久免检测人员。
     for (let [id, name] of allMembers) {
-      if (!activeUsers.has(id) && !exemptUsers.has(String(id))) {
-        // 使用 Markdown 格式强制艾特
-        mentions += `[${name}](tg://user?id=${id}) `;
+      const isAdmin = groupAdminIds.has(String(id));
+      const hasUploaded = sameIdSetHas(activeUsers, id);
+      const isManuallyExempt = exemptUsers.has(String(id));
+      if (!isAdmin && !hasUploaded && !isManuallyExempt) {
+        const safeName = String(name || 'Employee').replace(/\\/g, '\\\\').replace(/\[/g, '\\[').replace(/\]/g, '\\]');
+        mentions += `[${safeName}](tg://user?id=${id}) `;
       }
     }
 
@@ -163,6 +261,8 @@ cron.schedule('0 12 * * *', async () => {
 
     // 每天重置发图记录，但保留 allMembers 名单以便第二天继续核查
     activeUsers.clear();
+    stateDate = today;
+    saveState(); // 立即保存重置状态，避免 Railway 重启后恢复旧的已上传记录。
     
   } catch (error) {
     console.error('定时任务执行出错:', error);
@@ -181,14 +281,47 @@ const ADMIN_IDS = (process.env.ADMIN_IDS || '')
 
 
 // 管理员永久免检测管理：私聊机器人使用 /exempt <Telegram ID> 和 /unexempt <Telegram ID>
-function isAuthorizedAdmin(ctx) {
-  return ctx.chat?.type === 'private' && ADMIN_IDS.includes(String(ctx.from.id));
+// 私聊管理命令：允许 Railway ADMIN_IDS 或当前 GROUP_ID 中的群主/管理员操作。
+async function requirePrivateAdmin(ctx) {
+  if (ctx.chat?.type !== 'private') {
+    await ctx.reply('Please use this command in a private chat with the bot.');
+    return false;
+  }
+  if (!(await isAuthorizedAdmin(ctx))) {
+    await ctx.reply('⛔ Only group administrators can use this command.');
+    return false;
+  }
+  return true;
 }
 
-bot.command('exempt', async (ctx) => {
-  if (!isAuthorizedAdmin(ctx)) {
-    return ctx.reply('⛔ Only authorized admins can manage permanent exemptions in private chat.');
+// 老员工补登记：群历史成员无法由 Telegram Bot API 批量枚举，管理员可在私聊补录。
+bot.command('register', async (ctx) => {
+  if (!(await requirePrivateAdmin(ctx))) return;
+  const parts = ctx.message.text.trim().split(/\s+/);
+  const targetId = (parts[1] || '').trim();
+  const targetName = parts.slice(2).join(' ').trim();
+  if (!/^\d+$/.test(targetId) || !targetName) {
+    return ctx.reply('Usage: /register <Telegram_ID> <Name>\nExample: /register 123456789 Alex');
   }
+  const numericId = Number(targetId);
+  allMembers.set(numericId, targetName);
+  saveState();
+  await ctx.reply(`✅ Employee registered for daily screenshot detection.\n\n👤 ${targetName}\n🆔 ID: ${targetId}\n\nThis employee will be checked at 12:00 unless they upload a screenshot or are a current group admin / exempt user.`);
+});
+
+bot.command('unregister', async (ctx) => {
+  if (!(await requirePrivateAdmin(ctx))) return;
+  const targetId = (ctx.message.text.split(/\s+/)[1] || '').trim();
+  if (!/^\d+$/.test(targetId)) {
+    return ctx.reply('Usage: /unregister <Telegram_ID>');
+  }
+  removeMemberFromActiveRoster(targetId);
+  saveState();
+  await ctx.reply(`✅ ID ${targetId} removed from the screenshot detection roster.`);
+});
+
+bot.command('exempt', async (ctx) => {
+  if (!(await requirePrivateAdmin(ctx))) return;
 
   const targetId = (ctx.message.text.split(/\s+/)[1] || '').trim();
   if (!/^\d+$/.test(targetId)) {
@@ -205,9 +338,7 @@ bot.command('exempt', async (ctx) => {
 });
 
 bot.command('unexempt', async (ctx) => {
-  if (!isAuthorizedAdmin(ctx)) {
-    return ctx.reply('⛔ Only authorized admins can manage permanent exemptions in private chat.');
-  }
+  if (!(await requirePrivateAdmin(ctx))) return;
 
   const targetId = (ctx.message.text.split(/\s+/)[1] || '').trim();
   if (!/^\d+$/.test(targetId)) {
@@ -228,9 +359,7 @@ bot.command('unexempt', async (ctx) => {
 });
 
 bot.command('exemptlist', async (ctx) => {
-  if (!isAuthorizedAdmin(ctx)) {
-    return ctx.reply('⛔ Only authorized admins can view the exemption list in private chat.');
-  }
+  if (!(await requirePrivateAdmin(ctx))) return;
 
   if (exemptUsers.size === 0) {
     return ctx.reply('📋 Permanent exemption list is empty.');
@@ -254,8 +383,8 @@ bot.command('test', async (ctx) => {
     return ctx.reply('Please use /test in a private chat with this bot.');
   }
 
-  if (!ADMIN_IDS.includes(String(ctx.from.id))) {
-    return ctx.reply('⛔ You are not authorized to use this test menu.');
+  if (!(await isAuthorizedAdmin(ctx))) {
+    return ctx.reply('⛔ Only group administrators can use this test menu.');
   }
 
   await ctx.reply(
@@ -267,7 +396,7 @@ bot.command('test', async (ctx) => {
 });
 
 bot.action('test_screenshot_reminder', async (ctx) => {
-  if (ctx.chat.type !== 'private' || !ADMIN_IDS.includes(String(ctx.from.id))) {
+  if (ctx.chat.type !== 'private' || !(await isAuthorizedAdmin(ctx))) {
     return ctx.answerCbQuery('Not authorized.', { show_alert: true });
   }
 
@@ -276,7 +405,7 @@ bot.action('test_screenshot_reminder', async (ctx) => {
 });
 
 bot.action('test_noon_detection', async (ctx) => {
-  if (ctx.chat.type !== 'private' || !ADMIN_IDS.includes(String(ctx.from.id))) {
+  if (ctx.chat.type !== 'private' || !(await isAuthorizedAdmin(ctx))) {
     return ctx.answerCbQuery('Not authorized.', { show_alert: true });
   }
 
@@ -284,9 +413,12 @@ bot.action('test_noon_detection', async (ctx) => {
 
   const today = moment().tz(TIMEZONE).format('YYYY-MM-DD');
   const pending = [];
+  const groupAdminIds = await getCurrentGroupAdminIds();
 
   for (const [id, name] of allMembers) {
-    if (!activeUsers.has(id) && !exemptUsers.has(String(id))) {
+    if (!groupAdminIds.has(String(id)) &&
+        !sameIdSetHas(activeUsers, id) &&
+        !exemptUsers.has(String(id))) {
       pending.push({ id, name });
     }
   }
@@ -318,12 +450,15 @@ bot.action('test_noon_detection', async (ctx) => {
 
 
 // 5. 启动机器人
-bot.launch()
+bot.launch({
+  allowedUpdates: ['message', 'chat_member', 'callback_query']
+})
   .then(() => {
     console.log('------------------------------------');
     console.log('✅ 全自动核查机器人已成功启动！');
     console.log('✅ 目标群组 ID:', GROUP_ID);
-    console.log('✅ 排除群主和管理员，仅检测普通成员');
+    console.log('✅ 自动识别当前群主/管理员并免除截图检测');
+    console.log('✅ 订阅 chat_member：新成员自动登记，退出成员自动移除');
     console.log('------------------------------------');
   })
   .catch((err) => {
