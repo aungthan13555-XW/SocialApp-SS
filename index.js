@@ -117,6 +117,15 @@ function loadState() {
 
 loadState();
 
+// HTML escaping helper shared by scheduled notifications and private test previews.
+function escapeHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 // --- 成员身份辅助函数 ---
 function isGroupAdminStatus(status) {
   return status === 'creator' || status === 'administrator';
@@ -562,11 +571,10 @@ bot.action('test_noon_detection', async (ctx) => {
   }
 
   const memberBlocks = pending.map(({ id, name }) => {
-    const safeName = String(name || 'Employee')
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    return `👤 Member: @<a href="tg://user?id=${id}">${safeName}</a>\\n` +
-      `✍🏻 ID:<a href="tg://user?id=${id}">${escapeHtml(id)}</a>`;
+    const userId = escapeHtml(id);
+    const userName = escapeHtml(name || 'Employee');
+    return `👤 Member: @<a href="tg://user?id=${userId}">${userName}</a>\n` +
+      `✍🏻 ID:<a href="tg://user?id=${userId}">${userId}</a>`;
   });
 
   await ctx.reply(
