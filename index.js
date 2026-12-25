@@ -314,14 +314,14 @@ cron.schedule('0 12 * * *', async () => {
 
       // 主群：严格按用户确认的格式，不添加 Point 统计字段。
       const memberBlocks = pendingMembers.map(({ id, name }) =>
-        `@<a href="tg://user?id=${id}">${escapeHtml(name)}</a>\n\n✍🏻 ID:<a href="tg://user?id=${id}">${escapeHtml(id)}</a>`
+        `👤 Member: @<a href="tg://user?id=${id}">${escapeHtml(name)}</a>\n` +
+        `✍🏻 ID:<a href="tg://user?id=${id}">${escapeHtml(id)}</a>`
       );
       const mainGroupText =
         `📢 Screenshot Reminder\n\n` +
-        `📅 Date: ${today}\n\n` +
-        `👤 Member:\n\n` +
-        `${memberBlocks.join('\n\n')}\n\n` +
-        `⚠️ No screenshot submitted.\n\n` +
+        `📅 Date: ${today}\n` +
+        `${memberBlocks.join('\n')}\n` +
+        `⚠️ No screenshot submitted.\n` +
         `📌 Total: ${pendingMembers.length} employee(s)`;
 
       await bot.telegram.sendMessage(GROUP_ID, mainGroupText, {
@@ -339,8 +339,8 @@ cron.schedule('0 12 * * *', async () => {
           const stats = getEmployeeStats(id, moment.tz(today, 'YYYY-MM-DD', TIMEZONE));
           const userUrl = `tg://user?id=${id}`;
           return (
-            `👤 <a href="${userUrl}">${escapeHtml(name)}</a> + ` +
-            `@<a href="${userUrl}">${escapeHtml(id)}</a>\n` +
+            `👤 Employee: @<a href="${userUrl}">${escapeHtml(name)}</a> + ` +
+            `<a href="${userUrl}">${escapeHtml(id)}</a>\n` +
             `❌ Deducted: 1 Point（5000 KS）\n` +
             `📊 Today's Deduction: ${stats.todayDeduction} Point(s)\n` +
             `📅 Monthly Deduction: ${stats.monthDeduction} Point(s)`
@@ -565,14 +565,16 @@ bot.action('test_noon_detection', async (ctx) => {
     const safeName = String(name || 'Employee')
       .replace(/&/g, '&amp;').replace(/</g, '&lt;')
       .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    return `@<a href="tg://user?id=${id}">${safeName}</a>\n\n✍🏻 ID:<a href="tg://user?id=${id}">${id}</a>`;
+    return `👤 Member: @<a href="tg://user?id=${id}">${safeName}</a>\\n` +
+      `✍🏻 ID:<a href="tg://user?id=${id}">${escapeHtml(id)}</a>`;
   });
+
   await ctx.reply(
     `🧪 Screenshot Reminder Preview\n\n` +
     `📢 Screenshot Reminder\n\n` +
-    `📅 Date: ${today}\n\n` +
-    `👤 Member:\n\n${memberBlocks.join('\n\n')}\n\n` +
-    `⚠️ No screenshot submitted.\n\n` +
+    `📅 Date: ${today}\n` +
+    `${memberBlocks.join('\n')}\n` +
+    `⚠️ No screenshot submitted.\n` +
     `📌 Total: ${pending.length} employee(s)\n\n` +
     `ℹ️ Private preview only. No group message, deduction, or daily reset was performed.`,
     { parse_mode: 'HTML' }
